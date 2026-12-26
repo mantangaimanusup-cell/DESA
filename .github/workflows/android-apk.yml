@@ -34,19 +34,23 @@ jobs:
           test -f source/desa-letter/settings.gradle.kts
           test -f source/desa-letter/build.gradle.kts
           test -f source/desa-letter/app/build.gradle.kts
-          echo "Project extracted successfully."
+          echo "Source project extracted successfully."
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK platform
+      # GitHub's ubuntu-latest runner already includes Android SDK.
+      # Do not use android-actions/setup-android: it attempts to install
+      # the obsolete "tools" package and fails with "Failed to find package".
+      - name: Configure Android SDK
         run: |
+          set -e
+          echo "ANDROID_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          test -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | sdkmanager --licenses >/dev/null
           sdkmanager --install "platforms;android-37" "build-tools;36.0.0"
           yes | sdkmanager --licenses >/dev/null
 
@@ -55,11 +59,10 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      # This source ZIP does not contain gradlew or gradle-wrapper.jar.
-      # Use the Gradle 9.3.1 installation provided by setup-gradle.
       - name: Build debug APK
         working-directory: source/desa-letter
         run: |
+          set -e
           gradle --no-daemon --stacktrace :app:assembleDebug
 
       - name: Upload APK artifact

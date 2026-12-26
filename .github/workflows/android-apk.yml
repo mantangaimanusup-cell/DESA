@@ -13,8 +13,12 @@ permissions:
 
 jobs:
   build-apk:
-    runs-on: ubuntu-latest
+    # Use a stable GitHub-hosted image with Android SDK preinstalled.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout repository
@@ -39,20 +43,19 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      # This action installs Android command-line tools and makes sdkmanager available.
-      # The previous workflow failed because sdkmanager was called without installing these tools.
-      - name: Set up Android SDK command-line tools
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android platform
+      # Do not run android-actions/setup-android here:
+      # that action invokes "sdkmanager tools", which is obsolete and fails.
+      - name: Install required Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
-          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER="$(command -v sdkmanager)"
+          test -d "$ANDROID_HOME/cmdline-tools"
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager tidak ditemukan di $ANDROID_HOME/cmdline-tools"
+            exit 1
           fi
-          echo "Using sdkmanager: $SDKMANAGER"
+          echo "Using: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" --install "platforms;android-37" "build-tools;36.0.0"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
@@ -62,8 +65,8 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      # The ZIP contains gradle-wrapper.properties but not the wrapper JAR/script.
-      # Use the installed Gradle distribution directly.
+      # The uploaded source archive has no gradlew executable / wrapper JAR.
+      # Use the Gradle distribution installed by setup-gradle.
       - name: Build debug APK
         working-directory: source/desa-letter
         shell: bash

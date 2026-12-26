@@ -13,7 +13,6 @@ permissions:
 
 jobs:
   build-apk:
-    # Use a stable GitHub-hosted image with Android SDK preinstalled.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -38,41 +37,34 @@ jobs:
           test -f source/desa-letter/app/build.gradle.kts
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      # Do not run android-actions/setup-android here:
-      # that action invokes "sdkmanager tools", which is obsolete and fails.
-      - name: Install required Android SDK packages
+      - name: Install Android SDK API 37.0
         shell: bash
         run: |
           set -euo pipefail
-          test -d "$ANDROID_HOME/cmdline-tools"
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager tidak ditemukan di $ANDROID_HOME/cmdline-tools"
-            exit 1
-          fi
-          echo "Using: $SDKMANAGER"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" --install "platforms;android-37" "build-tools;36.0.0"
+          # The source declares compileSdk API 37, minor API level 0.
+          # The SDK Manager package identifier is android-37.0, not android-37.
+          "$SDKMANAGER" --install "platforms;android-37.0" "build-tools;36.0.0"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          test -d "$ANDROID_HOME/platforms/android-37.0"
 
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "9.3.1"
 
-      # The uploaded source archive has no gradlew executable / wrapper JAR.
-      # Use the Gradle distribution installed by setup-gradle.
       - name: Build debug APK
         working-directory: source/desa-letter
         shell: bash
         run: |
           set -euo pipefail
-          gradle --version
           gradle --no-daemon --stacktrace :app:assembleDebug
 
       - name: Upload APK artifact

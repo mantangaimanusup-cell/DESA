@@ -22,42 +22,76 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Validate and extract source ZIP
+        id: source
         shell: bash
         run: |
           set -euo pipefail
-          test -s DESA_LETTER_SOURCE.zip || {
+
+          ZIP="DESA_LETTER_SOURCE.zip"
+          test -s "$ZIP" || {
             echo "::error::DESA_LETTER_SOURCE.zip tidak ditemukan di root repository."
             exit 1
           }
-          unzip -t DESA_LETTER_SOURCE.zip
+
+          unzip -t "$ZIP"
+          rm -rf source
           mkdir -p source
-          unzip -q DESA_LETTER_SOURCE.zip -d source
-          test -f source/settings.gradle.kts
-          test -f source/app/build.gradle.kts
-          echo "Source ZIP valid dan berhasil diekstrak."
+          unzip -q "$ZIP" -d source
+
+          # Support both archive layouts:
+          # 1) settings.gradle.kts at ZIP root
+          # 2) settings.gradle.kts inside one top-level project folder
+          mapfile -t SETTINGS_FILES < <(
+            find source -mindepth 1 -maxdepth 4 -type f \
+              \( -name settings.gradle.kts -o -name settings.gradle \) \
+              -print
+          )
+
+          if [[ "${#SETTINGS_FILES[@]}" -ne 1 ]]; then
+            printf 'Found settings files:\n%s\n' "${SETTINGS_FILES[*]:-<none>}"
+            echo "::error::Harus ditemukan tepat satu settings.gradle(.kts) pada ZIP."
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
+          test -f "$PROJECT_DIR/app/build.gradle.kts" || {
+            echo "::error::File app/build.gradle.kts tidak ditemukan di $PROJECT_DIR"
+            exit 1
+          }
+
+          PROJECT_DIR="$(realpath "$PROJECT_DIR")"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Project root terdeteksi: $PROJECT_DIR"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
-      # Avoid android-actions/setup-android: prior logs show it calls obsolete `sdkmanager tools`.
       - name: Locate Android SDK command-line tools
         id: sdk
         shell: bash
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
-          test -n "$SDKMANAGER" || {
-            echo "::error::sdkmanager tidak ditemukan di $SDK_ROOT"
+          SDKMANAGER=""
+
+          if [[ -d "$SDK_ROOT/cmdline-tools" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "::error::sdkmanager tidak ditemukan di $SDK_ROOT/cmdline-tools."
+            echo "Periksa image runner atau pasang Android command-line tools."
             exit 1
-          }
+          fi
+
           echo "sdk_root=$SDK_ROOT" >> "$GITHUB_OUTPUT"
           echo "sdkmanager=$SDKMANAGER" >> "$GITHUB_OUTPUT"
 
-      - name: Install stable Android SDK API 36
+      - name: Install Android SDK packages
         shell: bash
         env:
           SDK_ROOT: ${{ steps.sdk.outputs.sdk_root }}
@@ -65,30 +99,49 @@ jobs:
         run: |
           set -euo pipefail
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+          "$SDKMANAGER" --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "platform-tools"
+
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "sdk.dir=$SDK_ROOT" > source/local.properties
+          echo "sdk.dir=$SDK_ROOT" > "${{ steps.source.outputs.project_dir }}/local.properties"
 
-      - name: Adapt compile SDK to installed stable platform
+      - name: Adapt compile SDK to installed platform when needed
         shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import os
+          import re
           from pathlib import Path
-          p = Path("source/app/build.gradle.kts")
+
+          p = Path(os.environ["PROJECT_DIR"]) / "app" / "build.gradle.kts"
           s = p.read_text(encoding="utf-8")
-          old = "compileSdk { version = release(37) { minorApiLevel = 0 } }"
-          if old in s:
-              s = s.replace(old, "compileSdk = 36", 1)
-          elif "compileSdk = 37" in s:
-              s = s.replace("compileSdk = 37", "compileSdk = 36", 1)
+
+          # Keep source unchanged unless it explicitly requires API 37.
+          replacements = [
+              (r'compileSdk\s*\{\s*version\s*=\s*release\(37\)\s*\{\s*minorApiLevel\s*=\s*0\s*\}\s*\}',
+               'compileSdk = 36'),
+              (r'compileSdk\s*=\s*37\b', 'compileSdk = 36'),
+          ]
+
+          updated = s
+          changed = False
+          for pattern, replacement in replacements:
+              updated, count = re.subn(pattern, replacement, updated, count=1, flags=re.MULTILINE)
+              if count:
+                  changed = True
+                  break
+
+          if changed:
+              p.write_text(updated, encoding="utf-8")
+              print("compileSdk 37 disesuaikan sementara ke API 36 untuk runner ini; targetSdk tidak diubah.")
           else:
-              raise SystemExit("Tidak menemukan deklarasi compileSdk 37 yang dikenali; hentikan agar file tidak diubah secara keliru.")
-          # targetSdk intentionally remains 37. It is an app behavior/API targeting choice,
-          # not the SDK platform required to compile source code.
-          p.write_text(s, encoding="utf-8")
-          print("compileSdk build sementara disetel ke API 36; targetSdk tetap sesuai source (37).")
+              print("Tidak ada deklarasi compileSdk 37 yang dikenali; file build dibiarkan apa adanya.")
           PY
 
       - name: Set up Gradle
@@ -96,25 +149,34 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
+      - name: Run unit tests
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest
+
       - name: Build debug APK
-        working-directory: source
+        working-directory: ${{ steps.source.outputs.project_dir }}
         run: gradle --no-daemon --stacktrace :app:assembleDebug
 
       - name: Verify APK
+        id: apk
         shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
         run: |
           set -euo pipefail
-          APK="source/app/build/outputs/apk/debug/app-debug.apk"
+          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK" || {
             echo "::error::APK tidak ditemukan atau kosong: $APK"
             exit 1
           }
+          echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
           ls -lh "$APK"
+          sha256sum "$APK"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: desa-letter-debug-apk
-          path: source/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.apk.outputs.apk_path }}
           if-no-files-found: error
           retention-days: 14

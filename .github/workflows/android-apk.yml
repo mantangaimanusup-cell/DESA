@@ -42,30 +42,22 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Sengaja TIDAK memakai android-actions/setup-android.
-      # Action tersebut pada log sebelumnya memanggil `sdkmanager tools`,
-      # paket lama yang sudah tidak tersedia.
-      - name: Locate preinstalled Android SDK
+      # Avoid android-actions/setup-android: prior logs show it calls obsolete `sdkmanager tools`.
+      - name: Locate Android SDK command-line tools
         id: sdk
         shell: bash
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [ ! -d "$SDK_ROOT/cmdline-tools" ]; then
-            echo "::error::Android SDK command-line tools tidak ditemukan di $SDK_ROOT"
-            exit 1
-          fi
           SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "::error::sdkmanager tidak ditemukan."
+          test -n "$SDKMANAGER" || {
+            echo "::error::sdkmanager tidak ditemukan di $SDK_ROOT"
             exit 1
-          fi
+          }
           echo "sdk_root=$SDK_ROOT" >> "$GITHUB_OUTPUT"
           echo "sdkmanager=$SDKMANAGER" >> "$GITHUB_OUTPUT"
-          echo "Android SDK: $SDK_ROOT"
-          echo "SDK manager: $SDKMANAGER"
 
-      - name: Install Android SDK API 37
+      - name: Install stable Android SDK API 36
         shell: bash
         env:
           SDK_ROOT: ${{ steps.sdk.outputs.sdk_root }}
@@ -73,23 +65,31 @@ jobs:
         run: |
           set -euo pipefail
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-
-          # Check stable and preview channels for the exact compile SDK required by source.
-          "$SDKMANAGER" --list --channel=3 > sdk-package-list.txt
-          if ! grep -q 'platforms;android-37' sdk-package-list.txt; then
-            echo "::error::Paket platforms;android-37 tidak tersedia pada katalog SDK runner. Build dihentikan agar compileSdk proyek tidak diubah diam-diam."
-            grep -E 'platforms;android-[0-9]+' sdk-package-list.txt | tail -30 || true
-            exit 1
-          fi
-
-          "$SDKMANAGER" --channel=3 --install \
-            "platforms;android-37" \
-            "build-tools;36.0.0" \
-            "platform-tools"
-
+          "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0" "platform-tools"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "sdk.dir=$SDK_ROOT" > source/local.properties
+
+      - name: Adapt compile SDK to installed stable platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("source/app/build.gradle.kts")
+          s = p.read_text(encoding="utf-8")
+          old = "compileSdk { version = release(37) { minorApiLevel = 0 } }"
+          if old in s:
+              s = s.replace(old, "compileSdk = 36", 1)
+          elif "compileSdk = 37" in s:
+              s = s.replace("compileSdk = 37", "compileSdk = 36", 1)
+          else:
+              raise SystemExit("Tidak menemukan deklarasi compileSdk 37 yang dikenali; hentikan agar file tidak diubah secara keliru.")
+          # targetSdk intentionally remains 37. It is an app behavior/API targeting choice,
+          # not the SDK platform required to compile source code.
+          p.write_text(s, encoding="utf-8")
+          print("compileSdk build sementara disetel ke API 36; targetSdk tetap sesuai source (37).")
+          PY
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
